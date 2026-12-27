@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
 """Ban-safe Google Colab A100 off-peak sniper & continuous keepalive daemon.
 
-Standalone version (zero third-party Python dependencies; requires `google-colab-cli`).
-
-Key safety & reliability features:
-1. Forces `COLAB_CLI_ASSIGN_RETRIES=0` so every probe sends exactly 1 clean POST request
-   (the CLI defaults to 3 retries = 4 rapid POSTs per failed call, which can trigger
-   Google's anti-abuse `outcome: 5 / DENYLISTED` lockouts on paid accounts).
-2. Waits for an off-peak local time window (e.g., `--start-after 07:00` Beijing time).
-3. Alternates `--gpu A100 --high-mem` and standard `--gpu A100` with polite randomized
-   intervals (default 6--10 min).
-4. Immediately aborts (circuit breaker) on any anti-abuse / denial signal (`403`,
-   `outcome: 5`, `DENYLISTED`, `abuse`, `suspended`).
-5. Once A100 is acquired, maintains lightweight kernel heartbeats via `colab exec -f`
-   (catching `TimeoutExpired` when your GPU is busy running heavy jobs so the daemon
-   never crashes or kills an active run), and separates `STOP` (stop daemon, keep A100)
-   from `RELEASE` (stop daemon and run `colab stop`).
+Standalone zero-dependency Python script (requires official `google-colab-cli`):
+- Forces `COLAB_CLI_ASSIGN_RETRIES=0` (1 clean POST per probe, avoiding `outcome: 5` bans).
+- Waits for an off-peak window (e.g., `--start-after 07:00`) before probing.
+- Alternates `--gpu A100 --high-mem` and standard `--gpu A100` with 6-10 min random cooldowns.
+- Immediately aborts on anti-abuse signals (`403`, `outcome: 5`, `DENYLISTED`, `abuse`).
+- Keeps A100 alive via 4-min `colab exec -f` heartbeats, catches `TimeoutExpired` when the
+  kernel is busy, and separates `STOP` (detach only) from `RELEASE` (`colab stop`).
 """
 from __future__ import annotations
 
@@ -28,41 +20,28 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 BAN_PATTERNS = (
-    '"outcome":5',
-    "outcome: 5",
-    "outcome:5",
-    "denylisted",
-    "403 forbidden",
-    "account suspended",
-    "suspected abusive",
-    "abuse",
+    '"outcome":5', "outcome: 5", "outcome:5", "denylisted",
+    "403 forbidden", "account suspended", "suspected abusive", "abuse",
 )
 
 
 def log(msg: str) -> None:
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] [a100-watch] {msg}", flush=True)
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [a100-watch] {msg}", flush=True)
 
 
 def notify_desktop(title: str, message: str) -> None:
-    """Best-effort desktop notification on macOS (osascript) or Linux (notify-send)."""
+    """Best-effort desktop notification on macOS or Linux."""
     try:
         sys_name = platform.system()
         if sys_name == "Darwin":
-            st = title.replace('"', "'")
-            sm = message.replace('"', "'")
-            subprocess.run(
-                ["osascript", "-e", f'display notification "{sm}" with title "{st}"'],
-                check=False,
-                timeout=10,
-            )
+            st, sm = title.replace('"', "'"), message.replace('"', "'")
+            subprocess.run(["osascript", "-e", f'display notification "{sm}" with title "{st}"'], check=False, timeout=10)
         elif sys_name == "Linux" and shutil.which("notify-send"):
             subprocess.run(["notify-send", title, message], check=False, timeout=10)
     except Exception:
@@ -79,9 +58,7 @@ def resolve_colab_bin(explicit: str | None = None) -> str:
     if found:
         return found
     fallback = Path.home() / ".local" / "bin" / "colab"
-    if fallback.is_file():
-        return str(fallback)
-    return "colab"
+    return str(fallback) if fallback.is_file() else "colab"
 
 
 def compute_wait_until(hhmm: str, now: datetime | None = None) -> datetime:
@@ -93,9 +70,7 @@ def compute_wait_until(hhmm: str, now: datetime | None = None) -> datetime:
     if not (0 <= h <= 23 and 0 <= m <= 59):
         raise ValueError(f"Invalid hour/minute in '{hhmm}'")
     target = cur.replace(hour=h, minute=m, second=0, microsecond=0)
-    if target <= cur:
-        target += timedelta(days=1)
-    return target
+    return target + timedelta(days=1) if target <= cur else target
 
 
 def looks_like_abuse_signal(text: str) -> bool:
@@ -134,34 +109,43 @@ def run_colab(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        [colab_bin, *colab_args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+        [colab_bin, *colab_args], env=env, capture_output=True, text=True, timeout=timeout, check=False
     )
 
 
+def _write_state(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _safe_usage(colab_bin: str) -> dict[str, Any]:
+    try:
+        u = run_colab(["usage"], colab_bin=colab_bin, timeout=25)
+        return parse_usage(u.stdout) if u.returncode == 0 else {}
+    except subprocess.TimeoutExpired:
+        return {}
+
+
+def _check_vm_still_present(session_name: str, colab_bin: str) -> bool:
+    """Non-blocking liveness check when the remote kernel is busy running a user job."""
+    for cmd in (["ls", "-s", session_name], ["sessions"]):
+        try:
+            chk = run_colab(cmd, colab_bin=colab_bin, timeout=25)
+            if cmd[0] == "ls" and chk.returncode == 0:
+                return True
+            if cmd[0] == "sessions" and chk.returncode == 0 and session_name in chk.stdout:
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+    return False
+
+
 def probe_a100_once(
-    session_name: str,
-    high_mem: bool,
-    *,
-    colab_bin: str,
-    timeout_sec: int = 75,
+    session_name: str, high_mem: bool, *, colab_bin: str, timeout_sec: int = 75
 ) -> tuple[str, str]:
-    """Send 1 single clean A100 assign request (`COLAB_CLI_ASSIGN_RETRIES=0`).
-
-    Returns `(status, detail)` where status in `{'ACQUIRED', 'UNAVAILABLE', 'BUSY', 'ABORT_RISK'}`.
-    """
-    args = ["new", "-s", session_name, "--gpu", "A100"]
-    if high_mem:
-        args.append("--high-mem")
-    extra_env = {
-        "COLAB_CLI_ASSIGN_RETRIES": "0",
-        "COLAB_CLI_REQUEST_TIMEOUT": "60",
-    }
-
+    """Send 1 single clean A100 assign request (`COLAB_CLI_ASSIGN_RETRIES=0`)."""
+    args = ["new", "-s", session_name, "--gpu", "A100"] + (["--high-mem"] if high_mem else [])
+    extra_env = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "60"}
     try:
         p = run_colab(args, colab_bin=colab_bin, timeout=timeout_sec, extra_env=extra_env)
         combined = f"{p.stdout}\n{p.stderr}".strip()
@@ -183,31 +167,6 @@ def probe_a100_once(
         return "UNAVAILABLE", f"Timed out after {timeout_sec}s"
 
 
-def _safe_usage(colab_bin: str) -> dict[str, Any]:
-    try:
-        u = run_colab(["usage"], colab_bin=colab_bin, timeout=25)
-        return parse_usage(u.stdout) if u.returncode == 0 else {}
-    except subprocess.TimeoutExpired:
-        return {}
-
-
-def _check_vm_still_present(session_name: str, colab_bin: str) -> bool:
-    """Non-blocking liveness check when the Jupyter kernel is busy running a user job."""
-    try:
-        ls_chk = run_colab(["ls", "-s", session_name], colab_bin=colab_bin, timeout=25)
-        if ls_chk.returncode == 0:
-            return True
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        ses_chk = run_colab(["sessions"], colab_bin=colab_bin, timeout=25)
-        if ses_chk.returncode == 0 and session_name in ses_chk.stdout:
-            return True
-    except subprocess.TimeoutExpired:
-        pass
-    return False
-
-
 def keepalive_loop(
     session_name: str,
     heartbeat_sec: int,
@@ -219,9 +178,7 @@ def keepalive_loop(
 ) -> int:
     """Keep acquired A100 alive until STOP/RELEASE flag or max_hold_hours ceiling."""
     state_dir.mkdir(parents=True, exist_ok=True)
-    state_file = state_dir / "state.json"
-    stop_flag = state_dir / "STOP"
-    release_flag = state_dir / "RELEASE"
+    state_file, stop_flag, release_flag = state_dir / "state.json", state_dir / "STOP", state_dir / "RELEASE"
     stop_flag.unlink(missing_ok=True)
     release_flag.unlink(missing_ok=True)
 
@@ -236,7 +193,6 @@ def keepalive_loop(
     usage_info = _safe_usage(colab_bin)
     started = time.time()
     max_hold_sec = max_hold_hours * 3600.0 if max_hold_hours > 0 else float("inf")
-
     state: dict[str, Any] = {
         "status": "HOLDING_A100",
         "session": session_name,
@@ -247,35 +203,23 @@ def keepalive_loop(
         "stop_flag": str(stop_flag),
         "release_flag": str(release_flag),
     }
-    state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_state(state_file, state)
 
-    log(
-        f"A100 ACQUIRED (session={session_name})! "
-        f"rate={usage_info.get('usage_rate', '?')} bal={usage_info.get('balance_text', '?')}"
-    )
+    log(f"A100 ACQUIRED (session={session_name})! rate={usage_info.get('usage_rate', '?')} bal={usage_info.get('balance_text', '?')}")
     if connect_url:
         log(f"Browser URL: {connect_url}")
-    notify_desktop(
-        "Google Colab A100 Acquired!",
-        f"session={session_name} rate={usage_info.get('usage_rate', '?')}",
-    )
+    notify_desktop("Google Colab A100 Acquired!", f"session={session_name} rate={usage_info.get('usage_rate', '?')}")
 
-    hb_code = (
+    hb_script = state_dir / "keepalive_heartbeat.py"
+    hb_script.write_text(
         "import subprocess, time, pathlib\n"
         "pathlib.Path('/content/.a100_keepalive').write_text(str(time.time()))\n"
-        "out = subprocess.check_output(\n"
-        "    ['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu', '--format=csv,noheader'],\n"
-        "    text=True,\n"
-        ").strip()\n"
-        "print('A100_ALIVE', out)\n"
+        "out = subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu', '--format=csv,noheader'], text=True).strip()\n"
+        "print('A100_ALIVE', out)\n",
+        encoding="utf-8",
     )
-    hb_script = state_dir / "keepalive_heartbeat.py"
-    hb_script.write_text(hb_code, encoding="utf-8")
 
-    consecutive_err = 0
-    should_release = False
-    last_reminder_h = 0.0
-
+    consecutive_err, should_release, last_reminder_h = 0, False, 0.0
     try:
         while True:
             if release_flag.exists():
@@ -292,71 +236,45 @@ def keepalive_loop(
                 should_release = release_on_ceiling
                 break
 
-            exec_ok = False
-            exec_out = ""
-            exec_err = ""
+            exec_ok, exec_out, exec_err = False, "", ""
             try:
-                p = run_colab(
-                    ["exec", "-s", session_name, "--timeout", "40", "-f", str(hb_script)],
-                    colab_bin=colab_bin,
-                    timeout=60,
-                )
+                p = run_colab(["exec", "-s", session_name, "--timeout", "40", "-f", str(hb_script)], colab_bin=colab_bin, timeout=60)
                 exec_ok = p.returncode == 0
                 exec_out = p.stdout.strip()
                 exec_err = (p.stderr or p.stdout).strip()[:180]
             except subprocess.TimeoutExpired:
-                exec_ok = False
                 exec_err = "colab exec timed out after 60s (kernel likely busy)"
 
             if exec_ok:
                 consecutive_err = 0
                 u_info = _safe_usage(colab_bin)
                 gpu_line = exec_out.splitlines()[-1] if exec_out else "OK"
-                log(
-                    f"[alive {held_h:.2f}h] {gpu_line} "
-                    f"| bal={u_info.get('balance_text', '?')} rate={u_info.get('usage_rate', '?')}"
-                )
-                state["last_heartbeat"] = datetime.now().isoformat(timespec="seconds")
-                state["held_hours"] = round(held_h, 2)
-                state["usage"] = u_info
-                state["kernel_state"] = "IDLE_OK"
-                state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                log(f"[alive {held_h:.2f}h] {gpu_line} | bal={u_info.get('balance_text', '?')} rate={u_info.get('usage_rate', '?')}")
+                state.update({"last_heartbeat": datetime.now().isoformat(timespec="seconds"), "held_hours": round(held_h, 2), "usage": u_info, "kernel_state": "IDLE_OK"})
+                _write_state(state_file, state)
+            elif _check_vm_still_present(session_name, colab_bin):
+                consecutive_err = 0
+                u_info = _safe_usage(colab_bin)
+                log(f"[alive {held_h:.2f}h] VM_ALIVE_KERNEL_BUSY ({exec_err}) | bal={u_info.get('balance_text', '?')} rate={u_info.get('usage_rate', '?')}")
+                state.update({"last_heartbeat": datetime.now().isoformat(timespec="seconds"), "held_hours": round(held_h, 2), "usage": u_info, "kernel_state": "BUSY_ALIVE"})
+                _write_state(state_file, state)
             else:
-                # Never treat a busy kernel running a heavy GPU job as a dead VM
-                if _check_vm_still_present(session_name, colab_bin):
-                    consecutive_err = 0
-                    u_info = _safe_usage(colab_bin)
-                    log(
-                        f"[alive {held_h:.2f}h] VM_ALIVE_KERNEL_BUSY ({exec_err}) "
-                        f"| bal={u_info.get('balance_text', '?')} rate={u_info.get('usage_rate', '?')}"
-                    )
-                    state["last_heartbeat"] = datetime.now().isoformat(timespec="seconds")
-                    state["held_hours"] = round(held_h, 2)
-                    state["usage"] = u_info
-                    state["kernel_state"] = "BUSY_ALIVE"
-                    state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-                else:
-                    consecutive_err += 1
-                    log(f"[alive {held_h:.2f}h] Heartbeat err #{consecutive_err} (session missing): {exec_err}")
-                    if consecutive_err >= 5:
-                        log("Lost A100 runtime after 5 consecutive failures with missing session.")
-                        state["status"] = "LOST"
-                        state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-                        notify_desktop("Colab A100 Lost", f"session={session_name} disconnected")
-                        return 1
+                consecutive_err += 1
+                log(f"[alive {held_h:.2f}h] Heartbeat err #{consecutive_err} (session missing): {exec_err}")
+                if consecutive_err >= 5:
+                    log("Lost A100 runtime after 5 consecutive failures with missing session.")
+                    state["status"] = "LOST"
+                    _write_state(state_file, state)
+                    notify_desktop("Colab A100 Lost", f"session={session_name} disconnected")
+                    return 1
 
             if held_h - last_reminder_h >= 2.0:
                 last_reminder_h = held_h
                 bal_txt = (state.get("usage") or {}).get("balance_text", "?")
-                notify_desktop(
-                    f"Colab A100 Running ({held_h:.1f}h)",
-                    f"session={session_name} balance={bal_txt}",
-                )
+                notify_desktop(f"Colab A100 Running ({held_h:.1f}h)", f"session={session_name} balance={bal_txt}")
 
             slept = 0
-            while slept < heartbeat_sec:
-                if stop_flag.exists() or release_flag.exists():
-                    break
+            while slept < heartbeat_sec and not (stop_flag.exists() or release_flag.exists()):
                 time.sleep(min(5, heartbeat_sec - slept))
                 slept += 5
     finally:
@@ -365,50 +283,28 @@ def keepalive_loop(
             try:
                 run_colab(["stop", "-s", session_name], colab_bin=colab_bin, timeout=45)
             except subprocess.TimeoutExpired:
-                log("Warning: `colab stop` timed out; please verify `colab usage` manually.")
-            state["status"] = "RELEASED"
-            state["post_usage"] = _safe_usage(colab_bin)
-            state["released_at"] = datetime.now().isoformat(timespec="seconds")
-            state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                log("Warning: `colab stop` timed out; verify `colab usage` manually.")
+            state.update({"status": "RELEASED", "post_usage": _safe_usage(colab_bin), "released_at": datetime.now().isoformat(timespec="seconds")})
+            _write_state(state_file, state)
             log(f"Post-release usage: {state['post_usage']}")
         elif state.get("status") == "HOLDING_A100":
-            state["status"] = "DETACHED_ALIVE"
-            state["detached_at"] = datetime.now().isoformat(timespec="seconds")
-            state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            state.update({"status": "DETACHED_ALIVE", "detached_at": datetime.now().isoformat(timespec="seconds")})
+            _write_state(state_file, state)
             log(f"Daemon exited cleanly; A100 session '{session_name}' remains RUNNING.")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Ban-safe Google Colab A100 off-peak sniper & keepalive daemon"
-    )
+    p = argparse.ArgumentParser(description="Ban-safe Google Colab A100 off-peak sniper & keepalive daemon")
     p.add_argument("--session", default="a100-keepalive", help="Colab session name")
-    p.add_argument(
-        "--start-after",
-        default="",
-        help="Wait until local HH:MM before probing (e.g., 07:00 Beijing off-peak)",
-    )
+    p.add_argument("--start-after", default="", help="Wait until local HH:MM before probing (e.g., 07:00)")
     p.add_argument("--min-interval-min", type=float, default=6.0, help="Min minutes between probes (default 6)")
     p.add_argument("--max-interval-min", type=float, default=10.0, help="Max minutes between probes (default 10)")
     p.add_argument("--max-attempts", type=int, default=48, help="Max probe attempts before stopping (default 48)")
-    p.add_argument("--heartbeat-sec", type=int, default=240, help="Keepalive heartbeat interval in seconds (default 240)")
-    p.add_argument(
-        "--max-hold-hours",
-        type=float,
-        default=6.0,
-        help="Safety ceiling hours to hold A100 (default 6.0; set 0 for unlimited until RELEASE)",
-    )
-    p.add_argument(
-        "--no-release-on-ceiling",
-        action="store_true",
-        help="Detach daemon without stopping A100 when max-hold-hours is reached",
-    )
-    p.add_argument(
-        "--state-dir",
-        default=str(Path.home() / ".colab-a100-watch"),
-        help="Directory for state.json, heartbeat script, and STOP/RELEASE flags",
-    )
+    p.add_argument("--heartbeat-sec", type=int, default=240, help="Heartbeat interval in seconds (default 240)")
+    p.add_argument("--max-hold-hours", type=float, default=6.0, help="Safety hold ceiling in hours (0 = unlimited)")
+    p.add_argument("--no-release-on-ceiling", action="store_true", help="Detach without stopping A100 at ceiling")
+    p.add_argument("--state-dir", default=str(Path.home() / ".colab-a100-watch"), help="State/flag directory")
     p.add_argument("--colab-bin", default="", help="Optional explicit path to `colab` CLI executable")
     return p
 
@@ -418,9 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     colab_bin = resolve_colab_bin(args.colab_bin or None)
     state_dir = Path(args.state_dir).expanduser()
     state_dir.mkdir(parents=True, exist_ok=True)
-    state_file = state_dir / "state.json"
-    stop_flag = state_dir / "STOP"
-    release_flag = state_dir / "RELEASE"
+    state_file, stop_flag, release_flag = state_dir / "state.json", state_dir / "STOP", state_dir / "RELEASE"
     stop_flag.unlink(missing_ok=True)
     release_flag.unlink(missing_ok=True)
 
@@ -440,23 +334,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.start_after:
         target = compute_wait_until(args.start_after)
         log(f"Waiting for off-peak window {target.strftime('%Y-%m-%d %H:%M:%S')}...")
-        state_file.write_text(
-            json.dumps(
-                {
-                    "status": "WAITING_WINDOW",
-                    "pid": os.getpid(),
-                    "start_at": target.isoformat(timespec="seconds"),
-                    "session": args.session,
-                    "max_attempts": args.max_attempts,
-                    "max_hold_hours": args.max_hold_hours,
-                    "stop_flag": str(stop_flag),
-                    "release_flag": str(release_flag),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        _write_state(state_file, {
+            "status": "WAITING_WINDOW", "pid": os.getpid(), "start_at": target.isoformat(timespec="seconds"),
+            "session": args.session, "max_attempts": args.max_attempts, "max_hold_hours": args.max_hold_hours,
+            "stop_flag": str(stop_flag), "release_flag": str(release_flag),
+        })
         while datetime.now() < target:
             if stop_flag.exists() or release_flag.exists():
                 log("STOP/RELEASE flag set while waiting; exiting.")
@@ -468,42 +350,21 @@ def main(argv: list[str] | None = None) -> int:
             log("STOP/RELEASE flag set; stopping probe loop.")
             return 0
 
-        high_mem = (attempt % 2 == 1)  # Alternate --high-mem and Standard
+        high_mem = (attempt % 2 == 1)
         shape_label = "High-RAM" if high_mem else "Standard"
+        _write_state(state_file, {
+            "status": "PROBING", "pid": os.getpid(), "attempt": attempt, "max_attempts": args.max_attempts,
+            "shape": shape_label, "last_probe_at": datetime.now().isoformat(timespec="seconds"),
+            "stop_flag": str(stop_flag), "release_flag": str(release_flag),
+        })
 
-        state_file.write_text(
-            json.dumps(
-                {
-                    "status": "PROBING",
-                    "pid": os.getpid(),
-                    "attempt": attempt,
-                    "max_attempts": args.max_attempts,
-                    "shape": shape_label,
-                    "last_probe_at": datetime.now().isoformat(timespec="seconds"),
-                    "stop_flag": str(stop_flag),
-                    "release_flag": str(release_flag),
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        # Avoid colliding with an already running GPU session
         u_info = _safe_usage(colab_bin)
         if u_info.get("active_assignments", 0) and int(u_info["active_assignments"]) > 0:
             try:
                 ses_chk = run_colab(["sessions"], colab_bin=colab_bin, timeout=25)
                 if ses_chk.returncode == 0 and args.session in ses_chk.stdout and "A100" in ses_chk.stdout.upper():
                     log(f"Found existing live A100 session '{args.session}'; resuming keepalive!")
-                    return keepalive_loop(
-                        session_name=args.session,
-                        heartbeat_sec=args.heartbeat_sec,
-                        max_hold_hours=args.max_hold_hours,
-                        release_on_ceiling=not args.no_release_on_ceiling,
-                        state_dir=state_dir,
-                        colab_bin=colab_bin,
-                    )
+                    return keepalive_loop(args.session, args.heartbeat_sec, args.max_hold_hours, not args.no_release_on_ceiling, state_dir, colab_bin=colab_bin)
             except subprocess.TimeoutExpired:
                 pass
             log(f"Attempt {attempt}/{args.max_attempts}: skipping (account already has an active assignment).")
@@ -512,14 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             st, detail = probe_a100_once(args.session, high_mem=high_mem, colab_bin=colab_bin)
             log(f"  -> {st}: {detail[:180]}")
             if st == "ACQUIRED":
-                return keepalive_loop(
-                    session_name=args.session,
-                    heartbeat_sec=args.heartbeat_sec,
-                    max_hold_hours=args.max_hold_hours,
-                    release_on_ceiling=not args.no_release_on_ceiling,
-                    state_dir=state_dir,
-                    colab_bin=colab_bin,
-                )
+                return keepalive_loop(args.session, args.heartbeat_sec, args.max_hold_hours, not args.no_release_on_ceiling, state_dir, colab_bin=colab_bin)
             if st == "ABORT_RISK":
                 log("SAFETY ABORT: detected potential anti-abuse/denylist signal; stopping immediately!")
                 notify_desktop("Colab A100 Watch Aborted", "Anti-abuse signal detected; stopped to protect account")
@@ -529,27 +383,13 @@ def main(argv: list[str] | None = None) -> int:
             wait_s = random.uniform(args.min_interval_min * 60.0, args.max_interval_min * 60.0)
             log(f"Cooling down {wait_s / 60.0:.1f} min before next polite probe...")
             slept = 0.0
-            while slept < wait_s:
-                if stop_flag.exists() or release_flag.exists():
-                    return 0
+            while slept < wait_s and not (stop_flag.exists() or release_flag.exists()):
                 step = min(10.0, wait_s - slept)
                 time.sleep(step)
                 slept += step
 
     log("Max attempts reached without acquiring A100.")
-    state_file.write_text(
-        json.dumps(
-            {
-                "status": "EXHAUSTED",
-                "pid": os.getpid(),
-                "attempts": args.max_attempts,
-                "finished_at": datetime.now().isoformat(timespec="seconds"),
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    _write_state(state_file, {"status": "EXHAUSTED", "pid": os.getpid(), "attempts": args.max_attempts, "finished_at": datetime.now().isoformat(timespec="seconds")})
     notify_desktop("Colab A100 Watch Finished", f"Completed {args.max_attempts} off-peak probes")
     return 1
 
